@@ -5,7 +5,6 @@ import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -35,7 +34,7 @@ class BLVietsubProvider : MainAPI() {
     private val sessionCache = ConcurrentHashMap<String, Pair<String, Long>>()
     private val sessionMutex = Mutex()
 
-   override val mainPage = run {
+    override val mainPage = run {
         val pages = mutableListOf<Pair<String, String>>()
 
         // 1. Mới cập nhật
@@ -298,15 +297,19 @@ class BLVietsubProvider : MainAPI() {
         val sources = payload.optJSONArray("sources") ?: return false
 
         if (type == "legacy") {
-            val items = (0 until sources.length()).map { sources.getJSONObject(it) }
-            items.apmap { src ->
-                resolvePlayableUrl(
-                    rawUrl = src.optString("url"),
-                    mode = src.optString("mode", "VIP"),
-                    serverName = src.optString("server", name),
-                    subtitleCallback = subtitleCallback,
-                    callback = callback
-                )
+            for (i in 0 until sources.length()) {
+                val src = sources.getJSONObject(i)
+                try {
+                    resolvePlayableUrl(
+                        rawUrl = src.optString("url"),
+                        mode = src.optString("mode", "VIP"),
+                        serverName = src.optString("server", name),
+                        subtitleCallback = subtitleCallback,
+                        callback = callback
+                    )
+                } catch (_: Exception) {
+                    // Bỏ qua server lỗi để tiếp tục lấy link các server khác
+                }
             }
             return true
         }
@@ -321,27 +324,31 @@ class BLVietsubProvider : MainAPI() {
             ).text
             val enforce = runCatching { JSONObject(cfgText).optBoolean("enforce", true) }.getOrDefault(true)
 
-            val initialToken: String? = if (enforce) {
+            var currentToken: String? = if (enforce) {
                 getOrFetchTurnstileSession(pageUrl, movieId, forceRefresh = false)
             } else null
 
-            val items = (0 until sources.length()).map { sources.getJSONObject(it) }
-            items.apmap { src ->
+            for (i in 0 until sources.length()) {
+                val src = sources.getJSONObject(i)
                 val serverName = src.optString("server", name)
                 val episodeId = src.optString("id")
 
-                var resolved = callV19Resolve(movieId, episodeId, initialToken)
+                try {
+                    var resolved = callV19Resolve(movieId, episodeId, currentToken)
 
-                if (resolved.first == 401 && enforce) {
-                    val freshToken = getOrFetchTurnstileSession(pageUrl, movieId, forceRefresh = true)
-                    resolved = callV19Resolve(movieId, episodeId, freshToken)
-                }
+                    if (resolved.first == 401 && enforce) {
+                        currentToken = getOrFetchTurnstileSession(pageUrl, movieId, forceRefresh = true)
+                        resolved = callV19Resolve(movieId, episodeId, currentToken)
+                    }
 
-                val json = resolved.second ?: return@apmap
-                val rawUrl = json.optString("url")
-                val mode = json.optString("mode", "VIP")
-                if (rawUrl.isNotBlank()) {
-                    resolvePlayableUrl(rawUrl, mode, serverName, subtitleCallback, callback)
+                    val json = resolved.second ?: continue
+                    val rawUrl = json.optString("url")
+                    val mode = json.optString("mode", "VIP")
+                    if (rawUrl.isNotBlank()) {
+                        resolvePlayableUrl(rawUrl, mode, serverName, subtitleCallback, callback)
+                    }
+                } catch (_: Exception) {
+                    // Bỏ qua server lỗi để tiếp tục lấy link các server khác
                 }
             }
             return true
@@ -354,81 +361,87 @@ class BLVietsubProvider : MainAPI() {
         pageUrl: String,
         movieId: String,
         forceRefresh: Boolean
-    ): String? = sessionMutex.withLock {
-        if (!forceRefresh) {
-            sessionCache[movieId]?.let { (token, expiry) ->
-                if (System.currentTimeMillis() < expiry - 30_000L) return@withLock token
-            }
-        } else {
-            sessionCache.remove(movieId)
-        }
-
-        val hookScript = """
-            (function() {
-              if (window.__blvSessionHooked) return;
-              window.__blvSessionHooked = true;
-              var sent = false;
-              function emit(token, exp) {
-                if (sent || !token) return;
-                sent = true;
-                var img = new Image();
-                img.src = 'https://blv-session.local/?token=' + encodeURIComponent(token) + '&exp=' + (exp || 600);
-              }
-              var origFetch = window.fetch;
-              window.fetch = function(input, init) {
-                var url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
-                try {
-                  if (url.indexOf('/api/v1/resolve') !== -1 && init && init.body) {
-                    var req = JSON.parse(init.body);
-                    if (req && req.session_token) emit(req.session_token, 600);
-                  }
-                } catch(e) {}
-                var p = origFetch.apply(this, arguments);
-                if (url.indexOf('/api/v1/session') !== -1) {
-                  p.then(function(res) {
-                    return res.clone().json().then(function(d) {
-                      if (d && d.session_token) emit(d.session_token, d.expires_in || 600);
-                    });
-                  }).catch(function(){});
+    ): String? {
+        sessionMutex.lock()
+        try {
+            if (!forceRefresh) {
+                val cached = sessionCache[movieId]
+                if (cached != null && System.currentTimeMillis() < cached.second - 30_000L) {
+                    return cached.first
                 }
-                return p;
-              };
-              function trigger() {
-                if (sent) return;
-                var btn = document.querySelector('.blv-cloud-player button.episode');
-                if (btn && !btn.disabled) { btn.click(); return; }
-                var watch = document.querySelector('.xemvideo');
-                if (watch) watch.click();
-              }
-              trigger();
-              var tries = 0;
-              var iv = setInterval(function() {
-                tries++;
-                if (sent || tries > 25) { clearInterval(iv); return; }
-                trigger();
-              }, 800);
-            })();
-        """.trimIndent()
+            } else {
+                sessionCache.remove(movieId)
+            }
 
-        return@withLock try {
-            val resolver = WebViewResolver(
-                interceptUrl = Regex("""blv-session\.local"""),
-                useOkhttp = false,
-                script = hookScript,
-                timeout = 25_000L
-            )
-            val res = app.get(pageUrl, interceptor = resolver)
-            val capturedUrl = res.url
-            val tokenMatch = Regex("""[?&]token=([^&]+)""").find(capturedUrl)?.groupValues?.get(1)
-            val expSec = Regex("""[?&]exp=(\d+)""").find(capturedUrl)?.groupValues?.get(1)?.toLongOrNull() ?: 600L
+            val hookScript = """
+                (function() {
+                  if (window.__blvSessionHooked) return;
+                  window.__blvSessionHooked = true;
+                  var sent = false;
+                  function emit(token, exp) {
+                    if (sent || !token) return;
+                    sent = true;
+                    var img = new Image();
+                    img.src = 'https://blv-session.local/?token=' + encodeURIComponent(token) + '&exp=' + (exp || 600);
+                  }
+                  var origFetch = window.fetch;
+                  window.fetch = function(input, init) {
+                    var url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                    try {
+                      if (url.indexOf('/api/v1/resolve') !== -1 && init && init.body) {
+                        var req = JSON.parse(init.body);
+                        if (req && req.session_token) emit(req.session_token, 600);
+                      }
+                    } catch(e) {}
+                    var p = origFetch.apply(this, arguments);
+                    if (url.indexOf('/api/v1/session') !== -1) {
+                      p.then(function(res) {
+                        return res.clone().json().then(function(d) {
+                          if (d && d.session_token) emit(d.session_token, d.expires_in || 600);
+                        });
+                      }).catch(function(){});
+                    }
+                    return p;
+                  };
+                  function trigger() {
+                    if (sent) return;
+                    var btn = document.querySelector('.blv-cloud-player button.episode');
+                    if (btn && !btn.disabled) { btn.click(); return; }
+                    var watch = document.querySelector('.xemvideo');
+                    if (watch) watch.click();
+                  }
+                  trigger();
+                  var tries = 0;
+                  var iv = setInterval(function() {
+                    tries++;
+                    if (sent || tries > 25) { clearInterval(iv); return; }
+                    trigger();
+                  }, 800);
+                })();
+            """.trimIndent()
 
-            if (!tokenMatch.isNullOrBlank()) {
-                val decoded = URLDecoder.decode(tokenMatch, "UTF-8")
-                sessionCache[movieId] = decoded to (System.currentTimeMillis() + expSec * 1000L)
-                decoded
-            } else null
-        } catch (_: Exception) {
-            null
+            return try {
+                val resolver = WebViewResolver(
+                    interceptUrl = Regex("""blv-session\.local"""),
+                    useOkhttp = false,
+                    script = hookScript,
+                    timeout = 25_000L
+                )
+                val res = app.get(pageUrl, interceptor = resolver)
+                val capturedUrl = res.url
+                val tokenMatch = Regex("""[?&]token=([^&]+)""").find(capturedUrl)?.groupValues?.get(1)
+                val expSec = Regex("""[?&]exp=(\d+)""").find(capturedUrl)?.groupValues?.get(1)?.toLongOrNull() ?: 600L
+
+                if (!tokenMatch.isNullOrBlank()) {
+                    val decoded = URLDecoder.decode(tokenMatch, "UTF-8")
+                    sessionCache[movieId] = decoded to (System.currentTimeMillis() + expSec * 1000L)
+                    decoded
+                } else null
+            } catch (_: Exception) {
+                null
+            }
+        } finally {
+            sessionMutex.unlock()
         }
     }
 
