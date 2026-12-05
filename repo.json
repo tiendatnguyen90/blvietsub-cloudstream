@@ -1,0 +1,8 @@
+{
+    "name": "Kho Phim Cá Nhân",
+    "description": "Add-on tự quản lý cho BLVietsub",
+    "manifestVersion": 1,
+    "pluginLists": [
+        "https://raw.githubusercontent.com/tiendatnguyen90/blvietsub-cloudstream/builds/plugins.json"
+    ]
+}

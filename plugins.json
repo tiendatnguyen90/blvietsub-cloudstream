@@ -1,0 +1,24 @@
+[
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=blvietsub.vip&sz=%size%",
+        "fileHash": "sha256-b0a4bf85ff7b144628e10e611ed26f02a1ae103908c673702198914c600968b8",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/tiendatnguyen90/blvietsub-cloudstream",
+        "fileSize": 75746,
+        "status": 1,
+        "language": "vi",
+        "authors": [
+            "Personal"
+        ],
+        "tvTypes": [
+            "AsianDrama",
+            "TvSeries",
+            "Movie"
+        ],
+        "version": 8,
+        "internalName": "BLVietsubProvider",
+        "description": "Xem phim BLVietsub (h\u1ed7 tr\u1ee3 API V19, v\u01b0\u1ee3t Turnstile & danh m\u1ee5c theo n\u0103m/qu\u1ed1c gia)",
+        "url": "https://raw.githubusercontent.com/tiendatnguyen90/blvietsub-cloudstream/builds/BLVietsubProvider.cs3",
+        "name": "BLVietsubProvider"
+    }
+]
