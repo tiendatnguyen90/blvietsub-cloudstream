@@ -4,12 +4,12 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
-import kotlinx.coroutines.sync.Mutex
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Element
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
@@ -30,9 +30,8 @@ class BLVietsubProvider : MainAPI() {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val cfKiller by lazy { CloudflareKiller() }
 
-    // Cache session_token theo movieId -> (token, expiryMs) và khóa chống mở trùng WebView
+    // Cache session_token theo movieId -> (token, expiryMs)
     private val sessionCache = ConcurrentHashMap<String, Pair<String, Long>>()
-    private val sessionMutex = Mutex()
 
     override val mainPage = run {
         val pages = mutableListOf<Pair<String, String>>()
@@ -120,7 +119,7 @@ class BLVietsubProvider : MainAPI() {
     override suspend fun load(url: String): LoadResponse {
         val cleanUrl = url.substringBefore("#")
         val doc = app.get(cleanUrl, interceptor = cfKiller).document
-        val contentEl = doc.selectFirst(".movie-content-1")
+        val contentEl: Element? = doc.selectFirst(".movie-content-1")
         val contentHtml = contentEl?.html().orEmpty()
 
         val rawTitle = doc.selectFirst("meta[property=og:title]")?.attr("content")
@@ -134,9 +133,13 @@ class BLVietsubProvider : MainAPI() {
             bodyHtml = contentHtml,
             fallbackThumb = doc.selectFirst("meta[property=og:image]")?.attr("content")
         )
-        val backdrop = doc.selectFirst(".page-cover img")?.let {
-            it.attr("data-src").ifBlank { it.attr("src") }
-        }?.takeIf { it.startsWith("http") }
+        val coverImg: Element? = doc.selectFirst(".page-cover img")
+        val backdrop = if (coverImg != null) {
+            coverImg.attr("data-src").ifBlank { coverImg.attr("src") }
+                .takeIf { it.startsWith("http") }
+        } else {
+            null
+        }
 
         val plot = Regex("""\[nd]([\s\S]*?)\[/nd]""", RegexOption.IGNORE_CASE)
             .find(contentHtml)?.groupValues?.get(1)?.let { Jsoup.parse(it).text().trim() }
@@ -362,86 +365,81 @@ class BLVietsubProvider : MainAPI() {
         movieId: String,
         forceRefresh: Boolean
     ): String? {
-        sessionMutex.lock()
-        try {
-            if (!forceRefresh) {
-                val cached = sessionCache[movieId]
-                if (cached != null && System.currentTimeMillis() < cached.second - 30_000L) {
-                    return cached.first
+        if (!forceRefresh) {
+            val cached = sessionCache[movieId]
+            if (cached != null && System.currentTimeMillis() < cached.second - 30_000L) {
+                return cached.first
+            }
+        } else {
+            sessionCache.remove(movieId)
+        }
+
+        val hookScript = """
+            (function() {
+              if (window.__blvSessionHooked) return;
+              window.__blvSessionHooked = true;
+              var sent = false;
+              function emit(token, exp) {
+                if (sent || !token) return;
+                sent = true;
+                var img = new Image();
+                img.src = 'https://blv-session.local/?token=' + encodeURIComponent(token) + '&exp=' + (exp || 600);
+              }
+              var origFetch = window.fetch;
+              window.fetch = function(input, init) {
+                var url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                try {
+                  if (url.indexOf('/api/v1/resolve') !== -1 && init && init.body) {
+                    var req = JSON.parse(init.body);
+                    if (req && req.session_token) emit(req.session_token, 600);
+                  }
+                } catch(e) {}
+                var p = origFetch.apply(this, arguments);
+                if (url.indexOf('/api/v1/session') !== -1) {
+                  p.then(function(res) {
+                    return res.clone().json().then(function(d) {
+                      if (d && d.session_token) emit(d.session_token, d.expires_in || 600);
+                    });
+                  }).catch(function(){});
                 }
-            } else {
-                sessionCache.remove(movieId)
-            }
+                return p;
+              };
+              function trigger() {
+                if (sent) return;
+                var btn = document.querySelector('.blv-cloud-player button.episode');
+                if (btn && !btn.disabled) { btn.click(); return; }
+                var watch = document.querySelector('.xemvideo');
+                if (watch) watch.click();
+              }
+              trigger();
+              var tries = 0;
+              var iv = setInterval(function() {
+                tries++;
+                if (sent || tries > 25) { clearInterval(iv); return; }
+                trigger();
+              }, 800);
+            })();
+        """.trimIndent()
 
-            val hookScript = """
-                (function() {
-                  if (window.__blvSessionHooked) return;
-                  window.__blvSessionHooked = true;
-                  var sent = false;
-                  function emit(token, exp) {
-                    if (sent || !token) return;
-                    sent = true;
-                    var img = new Image();
-                    img.src = 'https://blv-session.local/?token=' + encodeURIComponent(token) + '&exp=' + (exp || 600);
-                  }
-                  var origFetch = window.fetch;
-                  window.fetch = function(input, init) {
-                    var url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
-                    try {
-                      if (url.indexOf('/api/v1/resolve') !== -1 && init && init.body) {
-                        var req = JSON.parse(init.body);
-                        if (req && req.session_token) emit(req.session_token, 600);
-                      }
-                    } catch(e) {}
-                    var p = origFetch.apply(this, arguments);
-                    if (url.indexOf('/api/v1/session') !== -1) {
-                      p.then(function(res) {
-                        return res.clone().json().then(function(d) {
-                          if (d && d.session_token) emit(d.session_token, d.expires_in || 600);
-                        });
-                      }).catch(function(){});
-                    }
-                    return p;
-                  };
-                  function trigger() {
-                    if (sent) return;
-                    var btn = document.querySelector('.blv-cloud-player button.episode');
-                    if (btn && !btn.disabled) { btn.click(); return; }
-                    var watch = document.querySelector('.xemvideo');
-                    if (watch) watch.click();
-                  }
-                  trigger();
-                  var tries = 0;
-                  var iv = setInterval(function() {
-                    tries++;
-                    if (sent || tries > 25) { clearInterval(iv); return; }
-                    trigger();
-                  }, 800);
-                })();
-            """.trimIndent()
+        return try {
+            val resolver = WebViewResolver(
+                interceptUrl = Regex("""blv-session\.local"""),
+                useOkhttp = false,
+                script = hookScript,
+                timeout = 25_000L
+            )
+            val res = app.get(pageUrl, interceptor = resolver)
+            val capturedUrl = res.url
+            val tokenMatch = Regex("""[?&]token=([^&]+)""").find(capturedUrl)?.groupValues?.get(1)
+            val expSec = Regex("""[?&]exp=(\d+)""").find(capturedUrl)?.groupValues?.get(1)?.toLongOrNull() ?: 600L
 
-            return try {
-                val resolver = WebViewResolver(
-                    interceptUrl = Regex("""blv-session\.local"""),
-                    useOkhttp = false,
-                    script = hookScript,
-                    timeout = 25_000L
-                )
-                val res = app.get(pageUrl, interceptor = resolver)
-                val capturedUrl = res.url
-                val tokenMatch = Regex("""[?&]token=([^&]+)""").find(capturedUrl)?.groupValues?.get(1)
-                val expSec = Regex("""[?&]exp=(\d+)""").find(capturedUrl)?.groupValues?.get(1)?.toLongOrNull() ?: 600L
-
-                if (!tokenMatch.isNullOrBlank()) {
-                    val decoded = URLDecoder.decode(tokenMatch, "UTF-8")
-                    sessionCache[movieId] = decoded to (System.currentTimeMillis() + expSec * 1000L)
-                    decoded
-                } else null
-            } catch (_: Exception) {
-                null
-            }
-        } finally {
-            sessionMutex.unlock()
+            if (!tokenMatch.isNullOrBlank()) {
+                val decoded = URLDecoder.decode(tokenMatch, "UTF-8")
+                sessionCache[movieId] = decoded to (System.currentTimeMillis() + expSec * 1000L)
+                decoded
+            } else null
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -579,11 +577,15 @@ class BLVietsubProvider : MainAPI() {
             return tmdbMatch.replace(Regex("""/t/p/(?:original|w\d+)/"""), "/t/p/w500/")
         }
 
-        val firstImg = Jsoup.parse(bodyHtml)
+        val firstImgEl: Element? = Jsoup.parse(bodyHtml)
             .select("img:not(#thumbnail-phim)")
             .firstOrNull()
-            ?.let { it.attr("data-src").ifBlank { it.attr("src") } }
-            ?.takeIf { it.startsWith("http") && !it.contains("blogger_img_proxy") }
+        val firstImg = if (firstImgEl != null) {
+            firstImgEl.attr("data-src").ifBlank { firstImgEl.attr("src") }
+                .takeIf { it.startsWith("http") && !it.contains("blogger_img_proxy") }
+        } else {
+            null
+        }
 
         if (firstImg != null) return firstImg
 
