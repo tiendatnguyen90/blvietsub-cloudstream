@@ -33,7 +33,13 @@ class BLVietsubProvider : MainAPI() {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private val cfKiller by lazy { CloudflareKiller() }
 
-    private val sessionCache = ConcurrentHashMap<String, Pair<String, Long>>()
+    private data class V19Session(
+        val token: String,
+        val expiryMs: Long,
+        val userAgent: String?
+    )
+
+    private val sessionCache = ConcurrentHashMap<String, V19Session>()
     private val nextPageCache = ConcurrentHashMap<String, String>()
 
     override val mainPage = run {
@@ -262,10 +268,10 @@ class BLVietsubProvider : MainAPI() {
         }
 
         val ogDescEl: Element? = doc.selectFirst("meta[property=og:description]")
-        val plot = Regex("""\[nd]([\s\S]*?)\[/nd]""", RegexOption.IGNORE_CASE)
+        val basePlot = Regex("""\[nd]([\s\S]*?)\[/nd]""", RegexOption.IGNORE_CASE)
             .find(contentHtml)?.groupValues?.get(1)?.let { Jsoup.parse(it).text().trim() }
             ?.takeIf { it.isNotBlank() }
-            ?: ogDescEl?.attr("content")
+            ?: ogDescEl?.attr("content").orEmpty()
 
         val tags = mutableListOf<String>()
         for (tagEl: Element in doc.select(".theloai a.the-loai")) {
@@ -284,16 +290,27 @@ class BLVietsubProvider : MainAPI() {
             .orEmpty()
 
         val episodes = mutableListOf<Episode>()
+        var techInfo = ""
 
         val cloudPlayerEl: Element? = doc.selectFirst(".blv-cloud-player[data-blv-movie]")
         val cloudMovieId = cloudPlayerEl?.attr("data-blv-movie")?.trim()
 
         if (!cloudMovieId.isNullOrBlank()) {
-            episodes.addAll(loadV19Episodes(cleanUrl, cloudMovieId))
+            val v19Result = loadV19Episodes(cleanUrl, cloudMovieId)
+            episodes.addAll(v19Result.first)
+            techInfo = v19Result.second
         }
 
         if (episodes.isEmpty()) {
-            episodes.addAll(loadLegacyEpisodes(contentHtml))
+            val legacyResult = loadLegacyEpisodes(contentHtml)
+            episodes.addAll(legacyResult.first)
+            if (techInfo.isBlank()) techInfo = legacyResult.second
+        }
+
+        val fullPlot = if (techInfo.isNotBlank()) {
+            "$basePlot\n\n[$techInfo]"
+        } else {
+            basePlot
         }
 
         val isMovie = tags.any { it.equals("Phim lẻ", ignoreCase = true) } && episodes.size <= 1
@@ -307,7 +324,7 @@ class BLVietsubProvider : MainAPI() {
             this.posterHeaders = mapOf("Referer" to "$mainUrl/")
             this.backgroundPosterUrl = backdrop ?: poster
             this.year = year
-            this.plot = plot
+            this.plot = fullPlot
             this.tags = tags
             if (actors.isNotEmpty()) {
                 this.actors = actors.map { ActorData(Actor(it)) }
@@ -315,28 +332,32 @@ class BLVietsubProvider : MainAPI() {
         }
     }
 
-    private suspend fun loadV19Episodes(pageUrl: String, movieId: String): List<Episode> {
+    private suspend fun loadV19Episodes(pageUrl: String, movieId: String): Pair<List<Episode>, String> {
         val manifestUrl = "$v19Api/api/v1/movies/${URLEncoder.encode(movieId, "UTF-8")}/manifest"
-        val resText = app.get(
+        val res = app.get(
             url = manifestUrl,
             headers = mapOf(
-                "User-Agent" to desktopUa,
                 "Origin" to mainUrl,
                 "Referer" to "$mainUrl/"
-            ),
-            interceptor = cfKiller
-        ).text
+            )
+        )
+        val resText = res.text
+        if (resText.trim().startsWith("<")) {
+            return emptyList<Episode>() to "BLV V19: Manifest HTTP ${res.code} (HTML)"
+        }
 
-        if (resText.trim().startsWith("<")) return emptyList()
-
-        val root = JSONObject(resText)
-        val servers = root.optJSONArray("servers") ?: return emptyList()
+        val root = runCatching { JSONObject(resText) }.getOrNull()
+            ?: return emptyList<Episode>() to "BLV V19: Manifest JSON lỗi"
+        val servers = root.optJSONArray("servers")
+            ?: return emptyList<Episode>() to "BLV V19: Không có server"
 
         val grouped = LinkedHashMap<String, Pair<String, MutableList<JSONObject>>>()
+        val serverNames = mutableListOf<String>()
 
         for (i in 0 until servers.length()) {
             val server = servers.getJSONObject(i)
             val serverName = server.optString("name", "Server ${i + 1}").trim()
+            serverNames.add(serverName)
             val eps = server.optJSONArray("episodes") ?: continue
 
             for (j in 0 until eps.length()) {
@@ -355,7 +376,7 @@ class BLVietsubProvider : MainAPI() {
             }
         }
 
-        return grouped.values.mapIndexed { idx, (label, sources) ->
+        val epsList = grouped.values.mapIndexed { idx, (label, sources) ->
             val payload = JSONObject().apply {
                 put("type", "v19")
                 put("pageUrl", pageUrl)
@@ -368,11 +389,24 @@ class BLVietsubProvider : MainAPI() {
                 this.episode = Regex("""\d+""").find(label)?.value?.toIntOrNull() ?: (idx + 1)
             }
         }
+
+        val cfgInfo = runCatching {
+            val cfg = JSONObject(
+                app.get(
+                    url = "$v19Api/api/v1/config",
+                    headers = mapOf("Origin" to mainUrl, "Referer" to "$mainUrl/")
+                ).text
+            )
+            "Turnstile=${cfg.optBoolean("enforce")}"
+        }.getOrDefault("Turnstile=?")
+
+        return epsList to "BLV V19 | SV: ${serverNames.joinToString(", ")} | $cfgInfo"
     }
 
-    private fun loadLegacyEpisodes(contentHtml: String): List<Episode> {
+    private fun loadLegacyEpisodes(contentHtml: String): Pair<List<Episode>, String> {
         val cleanText = Jsoup.parse(contentHtml.replace("<br>", "\n", ignoreCase = true)).text()
         val grouped = LinkedHashMap<String, Pair<String, MutableList<JSONObject>>>()
+        val serverNames = LinkedHashSet<String>()
 
         var currentServer = "VIP"
         val tokenRegex = Regex("""\[br/([^\]]+)]|\[([^|\*\-\]]+)([|\*\-])(https?://[^\]]+)]""", RegexOption.IGNORE_CASE)
@@ -390,6 +424,7 @@ class BLVietsubProvider : MainAPI() {
                     "-" -> "M3U8"
                     else -> "VIP"
                 }
+                serverNames.add(currentServer)
                 val key = normalizeEpKey(label)
                 val entry = grouped.getOrPut(key) { label to mutableListOf() }
                 entry.second.add(
@@ -402,7 +437,7 @@ class BLVietsubProvider : MainAPI() {
             }
         }
 
-        return grouped.values.mapIndexed { idx, (label, sources) ->
+        val epsList = grouped.values.mapIndexed { idx, (label, sources) ->
             val payload = JSONObject().apply {
                 put("type", "legacy")
                 put("sources", JSONArray(sources))
@@ -413,6 +448,8 @@ class BLVietsubProvider : MainAPI() {
                 this.episode = Regex("""\d+""").find(label)?.value?.toIntOrNull() ?: (idx + 1)
             }
         }
+
+        return epsList to "BLV Legacy | SV: ${serverNames.joinToString(", ")}"
     }
 
     override suspend fun loadLinks(
@@ -439,10 +476,10 @@ class BLVietsubProvider : MainAPI() {
                 val mode = src.optString("mode", "VIP")
                 val serverName = src.optString("server", name)
                 val ok = resolvePlayableUrl(rawUrl, mode, serverName, subtitleCallback, trackingCallback, debugLogs)
-                if (!ok) debugLogs.add("legacy[$serverName]=fail(${shortHost(rawUrl)})")
+                if (!ok) debugLogs.add("$serverName:${shortHost(rawUrl)}")
             }
             if (!foundAnyLink) {
-                throw ErrorLoadingException("BLV Debug: ${debugLogs.joinToString(" | ")}")
+                emitDiagnosticLink("LEGACY ${debugLogs.joinToString(" | ")}", callback)
             }
             return true
         }
@@ -454,23 +491,21 @@ class BLVietsubProvider : MainAPI() {
             val cfgRes = app.get(
                 url = "$v19Api/api/v1/config",
                 headers = mapOf(
-                    "User-Agent" to desktopUa,
                     "Origin" to mainUrl,
                     "Referer" to "$mainUrl/"
-                ),
-                interceptor = cfKiller
+                )
             )
             val enforce = runCatching { JSONObject(cfgRes.text).optBoolean("enforce", true) }.getOrDefault(true)
-            debugLogs.add("cfg=${cfgRes.code}/enforce=$enforce")
+            debugLogs.add("cfg=${cfgRes.code}/enf=$enforce")
 
-            var currentToken: String? = null
+            var activeSession: V19Session? = null
             var directFallback: Pair<String, String>? = null
 
             if (enforce) {
                 val captured = getOrFetchTurnstileSession(pageUrl, movieId, forceRefresh = false)
-                currentToken = captured.first
+                activeSession = captured.first
                 directFallback = captured.second
-                debugLogs.add("tok=${if (currentToken != null) "OK" else "NULL"}")
+                debugLogs.add("tok=${if (activeSession != null) "OK" else "NULL"}")
             }
 
             for (i in 0 until sources.length()) {
@@ -479,13 +514,23 @@ class BLVietsubProvider : MainAPI() {
                 val episodeId = src.optString("id")
 
                 try {
-                    var resolved = callV19Resolve(movieId, episodeId, currentToken)
+                    var resolved = callV19Resolve(
+                        movieId = movieId,
+                        episodeId = episodeId,
+                        sessionToken = activeSession?.token,
+                        userAgent = activeSession?.userAgent
+                    )
 
                     if (resolved.first == 401 && enforce) {
                         val refreshed = getOrFetchTurnstileSession(pageUrl, movieId, forceRefresh = true)
-                        currentToken = refreshed.first
+                        activeSession = refreshed.first
                         if (directFallback == null) directFallback = refreshed.second
-                        resolved = callV19Resolve(movieId, episodeId, currentToken)
+                        resolved = callV19Resolve(
+                            movieId = movieId,
+                            episodeId = episodeId,
+                            sessionToken = activeSession?.token,
+                            userAgent = activeSession?.userAgent
+                        )
                     }
 
                     val json = resolved.second
@@ -494,17 +539,18 @@ class BLVietsubProvider : MainAPI() {
 
                     if (rawUrl.isNotBlank()) {
                         val ok = resolvePlayableUrl(rawUrl, mode, serverName, subtitleCallback, trackingCallback, debugLogs)
-                        if (!ok) debugLogs.add("v19[$serverName]=fail(${shortHost(rawUrl)})")
+                        if (!ok) debugLogs.add("$serverName:${shortHost(rawUrl)}")
                     } else {
-                        debugLogs.add("res[$serverName]=HTTP${resolved.first}")
+                        val errMsg = json?.optString("error").orEmpty().take(20)
+                        debugLogs.add("$serverName:HTTP${resolved.first}($errMsg)")
                     }
                 } catch (e: Exception) {
-                    debugLogs.add("err[$serverName]=${e.javaClass.simpleName}")
+                    debugLogs.add("$serverName:${e.javaClass.simpleName}")
                 }
             }
 
             if (!foundAnyLink && directFallback != null) {
-                resolvePlayableUrl(
+                val ok = resolvePlayableUrl(
                     rawUrl = directFallback.first,
                     mode = directFallback.second,
                     serverName = "Web",
@@ -512,10 +558,11 @@ class BLVietsubProvider : MainAPI() {
                     callback = trackingCallback,
                     debugLogs = debugLogs
                 )
+                if (!ok) debugLogs.add("Web:${shortHost(directFallback.first)}")
             }
 
             if (!foundAnyLink) {
-                throw ErrorLoadingException("BLV Debug: ${debugLogs.joinToString(" | ")}")
+                emitDiagnosticLink("V19 ${debugLogs.joinToString(" | ")}", callback)
             }
             return true
         }
@@ -523,15 +570,31 @@ class BLVietsubProvider : MainAPI() {
         return false
     }
 
+    private suspend fun emitDiagnosticLink(
+        reason: String,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        callback(
+            newExtractorLink(
+                source = "DEBUG",
+                name = "[DEBUG] ${reason.take(140)}",
+                url = "https://127.0.0.1/blv-debug.mp4",
+                type = ExtractorLinkType.VIDEO
+            ) {
+                this.quality = Qualities.Unknown.value
+            }
+        )
+    }
+
     private suspend fun getOrFetchTurnstileSession(
         pageUrl: String,
         movieId: String,
         forceRefresh: Boolean
-    ): Pair<String?, Pair<String, String>?> {
+    ): Pair<V19Session?, Pair<String, String>?> {
         if (!forceRefresh) {
             val cached = sessionCache[movieId]
-            if (cached != null && System.currentTimeMillis() < cached.second - 30_000L) {
-                return cached.first to null
+            if (cached != null && System.currentTimeMillis() < cached.expiryMs - 30_000L) {
+                return cached to null
             }
         } else {
             sessionCache.remove(movieId)
@@ -545,8 +608,9 @@ class BLVietsubProvider : MainAPI() {
               function emit(params) {
                 if (sent) return;
                 sent = true;
+                var ua = encodeURIComponent(navigator.userAgent || '');
                 var img = new Image();
-                img.src = 'https://blv-session.local/?' + params;
+                img.src = 'https://blv-session.local/?' + params + '&ua=' + ua;
               }
               var origFetch = window.fetch;
               window.fetch = function(input, init) {
@@ -580,6 +644,8 @@ class BLVietsubProvider : MainAPI() {
               };
               function trigger() {
                 if (sent) return;
+                var list = document.querySelector('.movie-list');
+                if (list) list.style.display = 'block';
                 var wrap = document.querySelector('.blv19-turnstile-wrap');
                 if (wrap) {
                   wrap.style.display = 'block';
@@ -590,41 +656,49 @@ class BLVietsubProvider : MainAPI() {
                 var watch = document.querySelector('.xemvideo');
                 if (watch && !window.__blvWatched) {
                   window.__blvWatched = true;
-                  watch.click();
+                  try { watch.click(); } catch(e) {}
                 }
                 var btn = document.querySelector('.blv-cloud-player button.episode');
                 if (btn && !btn.disabled) {
-                  btn.click();
+                  try { btn.click(); } catch(e) {}
                 }
               }
               trigger();
               var tries = 0;
               var iv = setInterval(function() {
                 tries++;
-                if (sent || tries > 30) { clearInterval(iv); return; }
+                if (sent || tries > 35) { clearInterval(iv); return; }
                 trigger();
-              }, 700);
+              }, 800);
             })();
         """.trimIndent()
 
         return try {
+            // Không ép userAgent để WebView dùng UA thật của thiết bị, tránh bị Turnstile gắn cờ bot
             val resolver = WebViewResolver(
                 interceptUrl = Regex("""blv-session\.local"""),
-                userAgent = desktopUa,
                 useOkhttp = false,
                 script = hookScript,
-                timeout = 25_000L
+                timeout = 35_000L
             )
             val res = app.get(pageUrl, interceptor = resolver)
             val capturedUrl = res.url
+
+            val uaMatch = Regex("""[?&]ua=([^&]+)""").find(capturedUrl)?.groupValues?.get(1)
+            val realUa = uaMatch?.let { URLDecoder.decode(it, "UTF-8") }?.takeIf { it.isNotBlank() }
 
             val tokenMatch = Regex("""[?&]token=([^&]+)""").find(capturedUrl)?.groupValues?.get(1)
             val expSec = Regex("""[?&]exp=(\d+)""").find(capturedUrl)?.groupValues?.get(1)?.toLongOrNull() ?: 600L
 
             if (!tokenMatch.isNullOrBlank()) {
                 val decoded = URLDecoder.decode(tokenMatch, "UTF-8")
-                sessionCache[movieId] = decoded to (System.currentTimeMillis() + expSec * 1000L)
-                return decoded to null
+                val sess = V19Session(
+                    token = decoded,
+                    expiryMs = System.currentTimeMillis() + expSec * 1000L,
+                    userAgent = realUa
+                )
+                sessionCache[movieId] = sess
+                return sess to null
             }
 
             val directMatch = Regex("""[?&]direct=([^&]+)""").find(capturedUrl)?.groupValues?.get(1)
@@ -644,7 +718,8 @@ class BLVietsubProvider : MainAPI() {
     private suspend fun callV19Resolve(
         movieId: String,
         episodeId: String,
-        sessionToken: String?
+        sessionToken: String?,
+        userAgent: String?
     ): Pair<Int, JSONObject?> {
         val bodyJson = JSONObject().apply {
             put("movie_id", movieId)
@@ -652,16 +727,19 @@ class BLVietsubProvider : MainAPI() {
             if (!sessionToken.isNullOrBlank()) put("session_token", sessionToken)
         }.toString()
 
+        val headers = mutableMapOf(
+            "Content-Type" to "application/json",
+            "Origin" to mainUrl,
+            "Referer" to "$mainUrl/"
+        )
+        if (!userAgent.isNullOrBlank()) {
+            headers["User-Agent"] = userAgent
+        }
+
         val response = app.post(
             url = "$v19Api/api/v1/resolve",
-            headers = mapOf(
-                "User-Agent" to desktopUa,
-                "Content-Type" to "application/json",
-                "Origin" to mainUrl,
-                "Referer" to "$mainUrl/"
-            ),
-            requestBody = bodyJson.toRequestBody(jsonMediaType),
-            interceptor = cfKiller
+            headers = headers,
+            requestBody = bodyJson.toRequestBody(jsonMediaType)
         )
 
         val parsed = runCatching { JSONObject(response.text) }.getOrNull()
@@ -711,28 +789,42 @@ class BLVietsubProvider : MainAPI() {
 
         val embedUrl = if (mode.equals("VIP", ignoreCase = true)) transformApiPlayerUrl(url) else url
 
-        // 2. Bộ giải mã trực tiếp cho OK.ru
+        // 2. Giải mã trực tiếp OK.ru
         if (embedUrl.contains("ok.ru", ignoreCase = true) || embedUrl.contains("odnoklassniki.ru", ignoreCase = true)) {
             if (runCatching { extractOkRu(embedUrl, serverName, localCallback) }.getOrDefault(false)) {
                 return true
             }
         }
 
-        // 3. Bộ giải mã trực tiếp cho Dailymotion
+        // 3. Giải mã trực tiếp Dailymotion
         if (embedUrl.contains("dailymotion.com", ignoreCase = true) || embedUrl.contains("dai.ly", ignoreCase = true)) {
             if (runCatching { extractDailymotion(embedUrl, serverName, localCallback) }.getOrDefault(false)) {
                 return true
             }
         }
 
-        // 4. Bộ giải mã trực tiếp cho VK / VKVideo
+        // 4. Giải mã trực tiếp VK / VKVideo
         if (embedUrl.contains("vkvideo.ru", ignoreCase = true) || embedUrl.contains("vk.com", ignoreCase = true)) {
             if (runCatching { extractVk(embedUrl, serverName, localCallback) }.getOrDefault(false)) {
                 return true
             }
         }
 
-        // 5. Bộ giải mã tích hợp sẵn của Cloudstream
+        // 5. Giải mã trực tiếp Dzen.ru
+        if (embedUrl.contains("dzen.ru", ignoreCase = true)) {
+            if (runCatching { extractDzen(embedUrl, serverName, localCallback) }.getOrDefault(false)) {
+                return true
+            }
+        }
+
+        // 6. Giải mã trực tiếp Blogger Video
+        if (embedUrl.contains("blogger.com/video.g", ignoreCase = true)) {
+            if (runCatching { extractBloggerVideo(embedUrl, serverName, localCallback) }.getOrDefault(false)) {
+                return true
+            }
+        }
+
+        // 7. Bộ giải mã tích hợp sẵn của Cloudstream
         val extractorCandidate = if (embedUrl.contains("vkvideo.ru", ignoreCase = true)) {
             embedUrl.replace("vkvideo.ru", "vk.com", ignoreCase = true)
         } else {
@@ -743,12 +835,12 @@ class BLVietsubProvider : MainAPI() {
         }
         if (emitted) return true
 
-        // 6. Dự phòng: WebView có tự động bấm nút Play để bắt luồng .m3u8 / .mp4
+        // 8. Dự phòng: WebView chạy ngầm bắt luồng .m3u8 / .mp4
         if (sniffStreamWithWebView(embedUrl, serverName, localCallback)) {
             return true
         }
 
-        debugLogs.add("noStream(${shortHost(embedUrl)})")
+        debugLogs.add("fail(${shortHost(embedUrl)})")
         return false
     }
 
@@ -758,13 +850,11 @@ class BLVietsubProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         var found = false
-        val res = app.get(
-            url = embedUrl,
-            headers = mapOf(
-                "User-Agent" to desktopUa,
-                "Referer" to "https://ok.ru/"
-            )
+        val headers = mapOf(
+            "User-Agent" to desktopUa,
+            "Referer" to "https://ok.ru/"
         )
+        val res = app.get(url = embedUrl, headers = headers)
         val doc = res.document
         val optionsEl: Element? = doc.selectFirst("div[data-options]")
         val optionsStr = optionsEl?.attr("data-options").orEmpty()
@@ -783,7 +873,8 @@ class BLVietsubProvider : MainAPI() {
             M3u8Helper.generateM3u8(
                 source = "$name - $serverName (OK)",
                 streamUrl = hlsUrl,
-                referer = "https://ok.ru/"
+                referer = "https://ok.ru/",
+                headers = headers
             ).forEach {
                 found = true
                 callback(it)
@@ -817,6 +908,7 @@ class BLVietsubProvider : MainAPI() {
                         type = ExtractorLinkType.VIDEO
                     ) {
                         this.referer = "https://ok.ru/"
+                        this.headers = headers
                         this.quality = quality
                     }
                 )
@@ -834,12 +926,13 @@ class BLVietsubProvider : MainAPI() {
         val id = Regex("""(?:dailymotion\.com/(?:embed/)?video/|dai\.ly/|[?&]video=)([A-Za-z0-9]+)""", RegexOption.IGNORE_CASE)
             .find(rawUrl)?.groupValues?.get(1) ?: return false
 
+        val headers = mapOf(
+            "User-Agent" to desktopUa,
+            "Referer" to "https://www.dailymotion.com/"
+        )
         val metaText = app.get(
             url = "https://www.dailymotion.com/player/metadata/video/$id",
-            headers = mapOf(
-                "User-Agent" to desktopUa,
-                "Referer" to "https://www.dailymotion.com/"
-            )
+            headers = headers
         ).text
         val root = runCatching { JSONObject(metaText) }.getOrNull() ?: return false
         val qualities = root.optJSONObject("qualities") ?: return false
@@ -863,7 +956,8 @@ class BLVietsubProvider : MainAPI() {
             M3u8Helper.generateM3u8(
                 source = "$name - $serverName (DM)",
                 streamUrl = m3u8,
-                referer = "https://www.dailymotion.com/"
+                referer = "https://www.dailymotion.com/",
+                headers = headers
             ).forEach {
                 found = true
                 callback(it)
@@ -878,23 +972,25 @@ class BLVietsubProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         var found = false
-        val text = app.get(
-            url = embedUrl,
-            headers = mapOf(
-                "User-Agent" to desktopUa,
-                "Referer" to "https://vkvideo.ru/"
-            )
-        ).text
+        val headers = mapOf(
+            "User-Agent" to desktopUa,
+            "Referer" to "https://vkvideo.ru/"
+        )
+        val rawText = app.get(url = embedUrl, headers = headers).text
+        val text = rawText
+            .replace("&quot;", "\"")
+            .replace("\\\"", "\"")
+            .replace("\\/", "/")
+            .replace("\\u0026", "&")
 
         val hlsRegex = Regex(""""(?:hls|hls_ondemand|hls_live)"\s*:\s*"(https?:[^"]+)"""")
         val hlsMatch = hlsRegex.find(text)?.groupValues?.get(1)
-            ?.replace("\\/", "/")
-            ?.replace("\\u0026", "&")
         if (!hlsMatch.isNullOrBlank()) {
             M3u8Helper.generateM3u8(
                 source = "$name - $serverName (VK)",
                 streamUrl = hlsMatch,
-                referer = "https://vkvideo.ru/"
+                referer = "https://vkvideo.ru/",
+                headers = headers
             ).forEach {
                 found = true
                 callback(it)
@@ -905,8 +1001,6 @@ class BLVietsubProvider : MainAPI() {
         mp4Regex.findAll(text).forEach { m ->
             val q = m.groupValues[1].toIntOrNull() ?: Qualities.Unknown.value
             val mp4Url = m.groupValues[2]
-                .replace("\\/", "/")
-                .replace("\\u0026", "&")
             if (mp4Url.startsWith("http")) {
                 found = true
                 callback(
@@ -917,7 +1011,75 @@ class BLVietsubProvider : MainAPI() {
                         type = ExtractorLinkType.VIDEO
                     ) {
                         this.referer = "https://vkvideo.ru/"
+                        this.headers = headers
                         this.quality = q
+                    }
+                )
+            }
+        }
+        return found
+    }
+
+    private suspend fun extractDzen(
+        embedUrl: String,
+        serverName: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        var found = false
+        val headers = mapOf(
+            "User-Agent" to desktopUa,
+            "Referer" to "https://dzen.ru/"
+        )
+        val text = app.get(url = embedUrl, headers = headers).text
+            .replace("\\/", "/")
+            .replace("\\u0026", "&")
+
+        val m3u8Matches = Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""")
+            .findAll(text)
+            .map { it.value }
+            .distinct()
+            .toList()
+
+        for (m3u8 in m3u8Matches) {
+            M3u8Helper.generateM3u8(
+                source = "$name - $serverName (Dzen)",
+                streamUrl = m3u8,
+                referer = "https://dzen.ru/",
+                headers = headers
+            ).forEach {
+                found = true
+                callback(it)
+            }
+        }
+        return found
+    }
+
+    private suspend fun extractBloggerVideo(
+        embedUrl: String,
+        serverName: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        var found = false
+        val text = app.get(url = embedUrl, headers = mapOf("Referer" to "$mainUrl/")).text
+        val match = Regex("""VIDEO_CONFIG\s*=\s*(\{[\s\S]*?\})\s*;""").find(text)?.groupValues?.get(1)
+            ?: return false
+        val json = runCatching { JSONObject(match) }.getOrNull() ?: return false
+        val streams = json.optJSONArray("streams") ?: return false
+
+        for (i in 0 until streams.length()) {
+            val s = streams.optJSONObject(i) ?: continue
+            val playUrl = s.optString("play_url")
+            if (playUrl.startsWith("http")) {
+                found = true
+                callback(
+                    newExtractorLink(
+                        source = "$name - $serverName (Blogger)",
+                        name = "$name - $serverName (Blogger)",
+                        url = playUrl,
+                        type = ExtractorLinkType.VIDEO
+                    ) {
+                        this.referer = "https://www.blogger.com/"
+                        this.quality = Qualities.Unknown.value
                     }
                 )
             }
@@ -989,7 +1151,6 @@ class BLVietsubProvider : MainAPI() {
         return try {
             val resolver = WebViewResolver(
                 interceptUrl = Regex("""(\.m3u8|\.mp4|master\.txt|playlist\.m3u8|videoplayback|googlevideo\.com)""", RegexOption.IGNORE_CASE),
-                userAgent = desktopUa,
                 useOkhttp = false,
                 script = autoPlayScript,
                 timeout = 18_000L
