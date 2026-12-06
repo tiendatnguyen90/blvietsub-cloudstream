@@ -1,5 +1,23 @@
 package com.blvietsub
 
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.Dialog
+import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.ViewGroup
+import android.view.Window
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.network.WebViewResolver
@@ -11,9 +29,12 @@ import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class BLVietsubProvider : MainAPI() {
     override var mainUrl = "https://www.blvietsub.vip"
@@ -51,6 +72,27 @@ class BLVietsubProvider : MainAPI() {
         val preResolved: List<ResolvedSource>,
         val status: String
     )
+
+    private class TurnstileBridge(
+        private val onStatusCb: (String) -> Unit,
+        private val onSuccessCb: (String, String, String, String) -> Unit,
+        private val onErrorCb: (String) -> Unit
+    ) {
+        @JavascriptInterface
+        fun onStatus(msg: String) {
+            onStatusCb(msg)
+        }
+
+        @JavascriptInterface
+        fun onSuccess(token: String, expStr: String, resolvedJson: String, userAgent: String) {
+            onSuccessCb(token, expStr, resolvedJson, userAgent)
+        }
+
+        @JavascriptInterface
+        fun onError(reason: String) {
+            onErrorCb(reason)
+        }
+    }
 
     private val sessionCache = ConcurrentHashMap<String, V19Session>()
     private val nextPageCache = ConcurrentHashMap<String, String>()
@@ -521,7 +563,6 @@ class BLVietsubProvider : MainAPI() {
             debugLogs.add("cfg=${cfgRes.code}/enf=$enforce")
 
             val priorityEps = sortedSources
-                .take(5)
                 .map { it.optString("server", name) to it.optString("id") }
                 .filter { it.second.isNotBlank() }
 
@@ -535,22 +576,10 @@ class BLVietsubProvider : MainAPI() {
                     activeSession = cached
                     debugLogs.add("ts=CACHED")
                 } else {
-                    val webRes = getV19ViaCleanSearchPage(sitekey, movieId, priorityEps)
+                    val webRes = getV19ViaVisibleWebView(sitekey, movieId, priorityEps)
                     activeSession = webRes.session
                     preResolved = webRes.preResolved
-                    debugLogs.add("ts1=${webRes.status}")
-
-                    if (
-                        activeSession == null &&
-                        preResolved.isEmpty() &&
-                        !webRes.status.contains("needs_click") &&
-                        pageUrl.isNotBlank()
-                    ) {
-                        val pageRes = getV19ViaMoviePage(pageUrl, movieId, priorityEps)
-                        activeSession = pageRes.session
-                        preResolved = pageRes.preResolved
-                        debugLogs.add("ts2=${pageRes.status}")
-                    }
+                    debugLogs.add("vis=${webRes.status}")
 
                     if (activeSession == null && preResolved.isEmpty()) {
                         val msg = "V19 ${debugLogs.joinToString(" | ")}"
@@ -560,7 +589,7 @@ class BLVietsubProvider : MainAPI() {
                 }
             }
 
-            // 1. Dùng ngay các link đã resolve trong cùng phiên WebView
+            // 1. Dùng ngay các link đã giải mã trong cùng phiên WebView hiển thị thật
             val handledServers = HashSet<String>()
             for (item in preResolved) {
                 handledServers.add(item.server)
@@ -576,7 +605,7 @@ class BLVietsubProvider : MainAPI() {
                 if (!ok) debugLogs.add("${item.server}:${shortHost(item.url)}")
             }
 
-            // 2. Gọi OkHttp /resolve cho các server còn lại nếu cần
+            // 2. Gọi /resolve bằng OkHttp cho các server còn lại (khi dùng session cache từ tập trước)
             if (foundLinksCount == 0 || preResolved.isEmpty()) {
                 for (src in sortedSources) {
                     val serverName = src.optString("server", name)
@@ -594,7 +623,7 @@ class BLVietsubProvider : MainAPI() {
                         if (resolved.first == 401 && enforce && !retriedRefresh) {
                             retriedRefresh = true
                             sessionCache.remove(movieId)
-                            val fresh = getV19ViaCleanSearchPage(sitekey, movieId, priorityEps)
+                            val fresh = getV19ViaVisibleWebView(sitekey, movieId, priorityEps)
                             activeSession = fresh.session
                             debugLogs.add("retry=${fresh.status}")
 
@@ -660,6 +689,10 @@ class BLVietsubProvider : MainAPI() {
         return false
     }
 
+    private fun dpToPx(act: Activity, dp: Int): Int {
+        return (dp * act.resources.displayMetrics.density).toInt()
+    }
+
     private fun buildEpisodeJsonArray(eps: List<Pair<String, String>>): String {
         val arr = JSONArray()
         for ((sv, id) in eps) {
@@ -673,74 +706,28 @@ class BLVietsubProvider : MainAPI() {
         return arr.toString()
     }
 
-    private fun parseWebHookResult(capturedUrl: String, movieId: String): V19WebResult {
-        if (!capturedUrl.contains("blv_hook=1")) {
-            return V19WebResult(null, emptyList(), "NO_HOOK")
-        }
-
-        val errMatch = Regex("[?&]err=([^&]+)").find(capturedUrl)?.groupValues?.get(1)
-        if (!errMatch.isNullOrBlank()) {
-            return V19WebResult(null, emptyList(), URLDecoder.decode(errMatch, "UTF-8"))
-        }
-
-        val uaMatch = Regex("[?&]ua=([^&]+)").find(capturedUrl)?.groupValues?.get(1)
-        val realUa = uaMatch?.let { URLDecoder.decode(it, "UTF-8") }?.takeIf { it.isNotBlank() }
-
-        val tokenMatch = Regex("[?&]token=([^&]+)").find(capturedUrl)?.groupValues?.get(1)
-        val expSec = Regex("[?&]exp=(\\d+)").find(capturedUrl)?.groupValues?.get(1)?.toLongOrNull() ?: 600L
-
-        val session = if (!tokenMatch.isNullOrBlank()) {
-            val decoded = URLDecoder.decode(tokenMatch, "UTF-8")
-            V19Session(
-                token = decoded,
-                expiryMs = System.currentTimeMillis() + expSec * 1000L,
-                userAgent = realUa
-            ).also { sessionCache[movieId] = it }
-        } else {
-            null
-        }
-
-        val resolvedList = mutableListOf<ResolvedSource>()
-        val resMatch = Regex("[?&]res=([^&]+)").find(capturedUrl)?.groupValues?.get(1)
-        if (!resMatch.isNullOrBlank()) {
-            val decodedRes = runCatching { URLDecoder.decode(resMatch, "UTF-8") }.getOrNull()
-            val arr = decodedRes?.let { runCatching { JSONArray(it) }.getOrNull() }
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val u = obj.optString("u").trim()
-                    if (u.startsWith("http")) {
-                        resolvedList.add(
-                            ResolvedSource(
-                                server = obj.optString("s", name),
-                                url = u,
-                                mode = obj.optString("m", "VIP").ifBlank { "VIP" }
-                            )
-                        )
-                    }
-                }
-            }
-        }
-
-        val directMatch = Regex("[?&]direct=([^&]+)").find(capturedUrl)?.groupValues?.get(1)
-        val modeMatch = Regex("[?&]mode=([^&]+)").find(capturedUrl)?.groupValues?.get(1) ?: "VIP"
-        if (!directMatch.isNullOrBlank()) {
-            val u = URLDecoder.decode(directMatch, "UTF-8")
-            val m = URLDecoder.decode(modeMatch, "UTF-8")
+    private fun parseResolvedJson(resolvedJson: String): List<ResolvedSource> {
+        val list = mutableListOf<ResolvedSource>()
+        if (resolvedJson.isBlank()) return list
+        val arr = runCatching { JSONArray(resolvedJson) }.getOrNull() ?: return list
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val u = obj.optString("u").trim()
             if (u.startsWith("http")) {
-                resolvedList.add(ResolvedSource("Web", u, m))
+                list.add(
+                    ResolvedSource(
+                        server = obj.optString("s", name),
+                        url = u,
+                        mode = obj.optString("m", "VIP").ifBlank { "VIP" }
+                    )
+                )
             }
         }
-
-        val status = when {
-            resolvedList.isNotEmpty() -> "OK(${resolvedList.size})"
-            session != null -> "OK_TOK"
-            else -> "EMPTY_HOOK"
-        }
-        return V19WebResult(session, resolvedList, status)
+        return list
     }
 
-    private suspend fun getV19ViaCleanSearchPage(
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun getV19ViaVisibleWebView(
         sitekey: String,
         movieId: String,
         priorityEps: List<Pair<String, String>>
@@ -749,318 +736,358 @@ class BLVietsubProvider : MainAPI() {
             return V19WebResult(null, emptyList(), "NO_SITEKEY")
         }
 
+        val act: Activity = CommonActivity.activity
+            ?: return V19WebResult(null, emptyList(), "NO_ACTIVITY")
+        if (act.isFinishing || act.isDestroyed) {
+            return V19WebResult(null, emptyList(), "ACT_CLOSED")
+        }
+
         val quotedMovieId = JSONObject.quote(movieId)
         val quotedSitekey = JSONObject.quote(sitekey)
         val epArrayJson = buildEpisodeJsonArray(priorityEps)
 
-        val hookScript = """
-            (function() {
-              if (window.__blvTsRun) return;
-              window.__blvTsRun = true;
-              var sent = false;
-              var stage = 'init';
-              var API = 'https://blvietsub-v19-api.yaoivn.workers.dev';
-              var MOVIE_ID = $quotedMovieId;
-              var SITEKEY = $quotedSitekey;
-              var EPS = $epArrayJson;
+        val htmlContent = """
+            <!DOCTYPE html>
+            <html lang='vi'>
+            <head>
+              <meta charset='utf-8'>
+              <meta name='viewport' content='width=device-width,initial-scale=1'>
+              <style>
+                html, body {
+                  margin: 0;
+                  padding: 0;
+                  width: 100%;
+                  height: 100%;
+                  background: #181a1c;
+                  color: #e5e7eb;
+                  font-family: sans-serif;
+                  display: flex;
+                  flex-direction: column;
+                  align-items: center;
+                  justify-content: center;
+                }
+                #ts-box {
+                  min-width: 300px;
+                  min-height: 70px;
+                  display: flex;
+                  align-items: center;
+                  justify-content: center;
+                }
+              </style>
+            </head>
+            <body>
+              <div id='ts-box'></div>
+              <script>
+                (function() {
+                  var done = false;
+                  var API = 'https://blvietsub-v19-api.yaoivn.workers.dev';
+                  var MOVIE_ID = $quotedMovieId;
+                  var SITEKEY = $quotedSitekey;
+                  var EPS = $epArrayJson;
 
-              function emit(params) {
-                if (sent) return;
-                sent = true;
-                var ua = encodeURIComponent(navigator.userAgent || '');
-                var target = 'https://www.blvietsub.vip/robots.txt?blv_hook=1&' + params + '&ua=' + ua;
-                try { fetch(target).catch(function(){}); } catch(e) {}
-                try { var img = new Image(); img.src = target; } catch(e) {}
-              }
-
-              setTimeout(function() {
-                if (!sent) emit('err=timeout_' + encodeURIComponent(stage));
-              }, 22000);
-
-              function packResolved(items) {
-                var kept = [];
-                for (var i = 0; i < items.length; i++) {
-                  kept.push(items[i]);
-                  if (encodeURIComponent(JSON.stringify(kept)).length > 1800) {
-                    kept.pop();
-                    break;
+                  function setStatus(m) {
+                    try { if (window.BLVBridge) window.BLVBridge.onStatus(String(m)); } catch(e) {}
                   }
-                }
-                return kept.length ? ('&res=' + encodeURIComponent(JSON.stringify(kept))) : '';
-              }
-
-              function resolveAllInBrowser(sessToken, expSec) {
-                stage = 'resolving_eps';
-                if (!EPS || !EPS.length) {
-                  emit('token=' + encodeURIComponent(sessToken) + '&exp=' + expSec);
-                  return;
-                }
-                var tasks = EPS.map(function(item) {
-                  return fetch(API + '/api/v1/resolve', {
-                    method: 'POST',
-                    mode: 'cors',
-                    credentials: 'omit',
-                    cache: 'no-store',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      movie_id: MOVIE_ID,
-                      episode_id: item.id,
-                      session_token: sessToken
-                    })
-                  }).then(function(r) {
-                    if (!r.ok) return null;
-                    return r.json().then(function(d) {
-                      if (d && d.url) return { s: item.s, u: d.url, m: d.mode || 'VIP' };
-                      return null;
-                    });
-                  }).catch(function() { return null; });
-                });
-
-                Promise.all(tasks).then(function(list) {
-                  var ok = list.filter(function(x) { return !!x; });
-                  emit('token=' + encodeURIComponent(sessToken) + '&exp=' + expSec + packResolved(ok));
-                }).catch(function() {
-                  emit('token=' + encodeURIComponent(sessToken) + '&exp=' + expSec);
-                });
-              }
-
-              try {
-                if (!document.body) {
-                  document.documentElement.appendChild(document.createElement('body'));
-                }
-                document.body.innerHTML = '<div id="ts-box" style="width:320px;height:70px;margin:16px auto;display:block;"></div>';
-                stage = 'loading_ts';
-                var s = document.createElement('script');
-                s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-                s.async = true;
-                s.defer = true;
-                s.onload = function() {
-                  stage = 'ts_loaded';
-                  if (!window.turnstile) {
-                    emit('err=ts_missing');
-                    return;
+                  function fail(reason) {
+                    if (done) return;
+                    done = true;
+                    try { if (window.BLVBridge) window.BLVBridge.onError(String(reason)); } catch(e) {}
                   }
-                  try {
-                    stage = 'rendering';
-                    window.turnstile.render('#ts-box', {
-                      sitekey: SITEKEY,
-                      theme: 'dark',
-                      size: 'flexible',
-                      action: 'blv_player',
-                      appearance: 'interaction-only',
-                      callback: function(tsToken) {
-                        stage = 'posting_session';
-                        fetch(API + '/api/v1/session', {
-                          method: 'POST',
-                          mode: 'cors',
-                          credentials: 'omit',
-                          cache: 'no-store',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ movie_id: MOVIE_ID, turnstile_token: tsToken })
-                        }).then(function(r) {
-                          return r.text().then(function(txt) {
-                            if (!r.ok) {
-                              emit('err=sess_http_' + r.status);
-                              return;
-                            }
-                            try {
-                              var d = JSON.parse(txt);
-                              if (d && d.session_token) {
-                                resolveAllInBrowser(d.session_token, d.expires_in || 600);
-                              } else {
-                                emit('err=sess_no_token');
-                              }
-                            } catch(pe) {
-                              emit('err=sess_bad_json');
-                            }
-                          });
-                        }).catch(function(fe) {
-                          emit('err=sess_fetch_' + encodeURIComponent(String(fe).slice(0, 20)));
-                        });
-                      },
-                      'before-interactive-callback': function() {
-                        stage = 'needs_click';
-                      },
-                      'error-callback': function(code) {
-                        emit('err=ts_err_' + encodeURIComponent(String(code || 'unknown')));
-                      },
-                      'expired-callback': function() {
-                        emit('err=ts_expired');
+                  function succeed(token, expSec, list) {
+                    if (done) return;
+                    done = true;
+                    try {
+                      if (window.BLVBridge) {
+                        window.BLVBridge.onSuccess(
+                          String(token || ''),
+                          String(expSec || 600),
+                          JSON.stringify(list || []),
+                          String(navigator.userAgent || '')
+                        );
                       }
-                    });
-                  } catch(re) {
-                    emit('err=render_' + encodeURIComponent(String(re).slice(0, 20)));
+                    } catch(e) {}
                   }
-                };
-                s.onerror = function() {
-                  emit('err=ts_onerror');
-                };
-                (document.head || document.documentElement).appendChild(s);
-              } catch(ge) {
-                emit('err=js_' + encodeURIComponent(String(ge).slice(0, 20)));
-              }
-            })();
-        """.trimIndent()
 
-        return try {
-            val resolver = WebViewResolver(
-                interceptUrl = Regex("blv_hook=1"),
-                useOkhttp = false,
-                script = hookScript,
-                timeout = 26_000L
-            )
-            val res = app.get("$mainUrl/search?q=blv_ts&max-results=1", interceptor = resolver)
-            parseWebHookResult(res.url, movieId)
-        } catch (e: Exception) {
-            V19WebResult(null, emptyList(), "EX_${e.javaClass.simpleName}")
-        }
-    }
-
-    private suspend fun getV19ViaMoviePage(
-        pageUrl: String,
-        movieId: String,
-        priorityEps: List<Pair<String, String>>
-    ): V19WebResult {
-        val epArrayJson = buildEpisodeJsonArray(priorityEps)
-        val quotedMovieId = JSONObject.quote(movieId)
-
-        val hookScript = """
-            (function() {
-              if (window.__blvPageHooked) return;
-              window.__blvPageHooked = true;
-              var sent = false;
-              var stage = 'p_init';
-              var API = 'https://blvietsub-v19-api.yaoivn.workers.dev';
-              var MOVIE_ID = $quotedMovieId;
-              var EPS = $epArrayJson;
-
-              function emit(params) {
-                if (sent) return;
-                sent = true;
-                var ua = encodeURIComponent(navigator.userAgent || '');
-                var target = 'https://www.blvietsub.vip/robots.txt?blv_hook=1&' + params + '&ua=' + ua;
-                try { fetch(target).catch(function(){}); } catch(e) {}
-                try { var img = new Image(); img.src = target; } catch(e) {}
-              }
-
-              setTimeout(function() {
-                if (!sent) emit('err=p_timeout_' + encodeURIComponent(stage));
-              }, 20000);
-
-              function packResolved(items) {
-                var kept = [];
-                for (var i = 0; i < items.length; i++) {
-                  kept.push(items[i]);
-                  if (encodeURIComponent(JSON.stringify(kept)).length > 1800) {
-                    kept.pop();
-                    break;
-                  }
-                }
-                return kept.length ? ('&res=' + encodeURIComponent(JSON.stringify(kept))) : '';
-              }
-
-              var origFetch = window.fetch;
-              function resolveAfterSession(sessToken, expSec) {
-                if (sent) return;
-                stage = 'p_resolving';
-                var tasks = EPS.map(function(item) {
-                  return origFetch(API + '/api/v1/resolve', {
-                    method: 'POST',
-                    mode: 'cors',
-                    credentials: 'omit',
-                    cache: 'no-store',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      movie_id: MOVIE_ID,
-                      episode_id: item.id,
-                      session_token: sessToken
-                    })
-                  }).then(function(r) {
-                    if (!r.ok) return null;
-                    return r.json().then(function(d) {
-                      if (d && d.url) return { s: item.s, u: d.url, m: d.mode || 'VIP' };
-                      return null;
-                    });
-                  }).catch(function() { return null; });
-                });
-                Promise.all(tasks).then(function(list) {
-                  var ok = list.filter(function(x) { return !!x; });
-                  emit('token=' + encodeURIComponent(sessToken) + '&exp=' + expSec + packResolved(ok));
-                }).catch(function() {
-                  emit('token=' + encodeURIComponent(sessToken) + '&exp=' + expSec);
-                });
-              }
-
-              window.fetch = function(input, init) {
-                var url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
-                try {
-                  if (url.indexOf('/api/v1/resolve') !== -1 && init && init.body) {
-                    var req = JSON.parse(init.body);
-                    if (req && req.session_token) {
-                      resolveAfterSession(req.session_token, 600);
+                  function resolveEpisodes(sessToken, expSec) {
+                    setStatus('Đã xác minh! Đang lấy link phim...');
+                    if (!EPS || !EPS.length) {
+                      succeed(sessToken, expSec, []);
+                      return;
                     }
-                  }
-                } catch(e) {}
-                var p = origFetch.apply(this, arguments);
-                if (url.indexOf('/api/v1/session') !== -1) {
-                  stage = 'p_sess_call';
-                  p.then(function(res) {
-                    return res.clone().json().then(function(d) {
-                      if (d && d.session_token) {
-                        resolveAfterSession(d.session_token, d.expires_in || 600);
-                      } else {
-                        stage = 'p_sess_http_' + res.status;
-                      }
+                    var tasks = EPS.map(function(item) {
+                      return fetch(API + '/api/v1/resolve', {
+                        method: 'POST',
+                        mode: 'cors',
+                        credentials: 'omit',
+                        cache: 'no-store',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          movie_id: MOVIE_ID,
+                          episode_id: item.id,
+                          session_token: sessToken
+                        })
+                      }).then(function(r) {
+                        if (!r.ok) return null;
+                        return r.json().then(function(d) {
+                          if (d && d.url) return { s: item.s, u: d.url, m: d.mode || 'VIP' };
+                          return null;
+                        });
+                      }).catch(function() { return null; });
                     });
-                  }).catch(function(){});
-                }
-                return p;
-              };
 
-              var origTap = window.tap;
-              window.tap = function(l, d) {
-                if (l && !sent) {
-                  emit('direct=' + encodeURIComponent(l) + '&mode=' + encodeURIComponent(d || 'VIP'));
-                }
-                if (typeof origTap === 'function') return origTap.apply(this, arguments);
-              };
+                    Promise.all(tasks).then(function(resList) {
+                      var ok = resList.filter(function(x) { return !!x; });
+                      succeed(sessToken, expSec, ok);
+                    }).catch(function() {
+                      succeed(sessToken, expSec, []);
+                    });
+                  }
 
-              function trigger() {
-                if (sent) return;
-                var watch = document.querySelector('.xemvideo');
-                if (watch && !window.__blvWatched) {
-                  window.__blvWatched = true;
-                  stage = 'p_watch';
-                  try { watch.click(); } catch(e) {}
-                }
-                var btn = document.querySelector('.blv-cloud-player button.episode');
-                if (btn && !btn.disabled) {
-                  stage = 'p_ep';
-                  try { btn.click(); } catch(e) {}
-                }
-              }
-              trigger();
-              var tries = 0;
-              var iv = setInterval(function() {
-                tries++;
-                if (sent || tries > 22) { clearInterval(iv); return; }
-                trigger();
-              }, 800);
-            })();
+                  setStatus('Đang tải Cloudflare Turnstile...');
+                  var s = document.createElement('script');
+                  s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+                  s.async = true;
+                  s.defer = true;
+                  s.onload = function() {
+                    if (!window.turnstile) {
+                      fail('ts_missing');
+                      return;
+                    }
+                    setStatus('Đang xác minh tự động...');
+                    try {
+                      window.turnstile.render('#ts-box', {
+                        sitekey: SITEKEY,
+                        theme: 'dark',
+                        size: 'normal',
+                        action: 'blv_player',
+                        appearance: 'always',
+                        callback: function(tsToken) {
+                          setStatus('Đang cấp phiên xem phim...');
+                          fetch(API + '/api/v1/session', {
+                            method: 'POST',
+                            mode: 'cors',
+                            credentials: 'omit',
+                            cache: 'no-store',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ movie_id: MOVIE_ID, turnstile_token: tsToken })
+                          }).then(function(r) {
+                            return r.text().then(function(txt) {
+                              if (!r.ok) {
+                                fail('sess_http_' + r.status);
+                                return;
+                              }
+                              try {
+                                var d = JSON.parse(txt);
+                                if (d && d.session_token) {
+                                  resolveEpisodes(d.session_token, d.expires_in || 600);
+                                } else {
+                                  fail('sess_no_token');
+                                }
+                              } catch(pe) {
+                                fail('sess_bad_json');
+                              }
+                            });
+                          }).catch(function(fe) {
+                            fail('sess_fetch_' + String(fe).slice(0, 24));
+                          });
+                        },
+                        'before-interactive-callback': function() {
+                          setStatus('Cần xác nhận thủ công: bấm vào ô vuông bên dưới (hoặc nhấn Back để hủy)');
+                        },
+                        'error-callback': function(code) {
+                          fail('ts_err_' + String(code || 'unknown'));
+                        },
+                        'expired-callback': function() {
+                          fail('ts_expired');
+                        }
+                      });
+                    } catch(re) {
+                      fail('render_' + String(re).slice(0, 24));
+                    }
+                  };
+                  s.onerror = function() {
+                    fail('ts_script_onerror');
+                  };
+                  document.head.appendChild(s);
+                })();
+              </script>
+            </body>
+            </html>
         """.trimIndent()
 
-        return try {
-            val resolver = WebViewResolver(
-                interceptUrl = Regex("blv_hook=1"),
-                useOkhttp = false,
-                script = hookScript,
-                timeout = 24_000L
-            )
-            val res = app.get(pageUrl, interceptor = resolver)
-            parseWebHookResult(res.url, movieId)
-        } catch (e: Exception) {
-            V19WebResult(null, emptyList(), "P_EX_${e.javaClass.simpleName}")
+        val mainHandler = Handler(Looper.getMainLooper())
+        val latch = CountDownLatch(1)
+        val done = AtomicBoolean(false)
+        val resultRef = AtomicReference<V19WebResult?>(null)
+        val dialogRef = AtomicReference<Dialog?>(null)
+        val webViewRef = AtomicReference<WebView?>(null)
+
+        fun closeAndFinish(res: V19WebResult) {
+            if (!done.compareAndSet(false, true)) return
+            resultRef.set(res)
+            mainHandler.post {
+                val wv = webViewRef.getAndSet(null)
+                if (wv != null) {
+                    try {
+                        wv.stopLoading()
+                        wv.removeJavascriptInterface("BLVBridge")
+                        wv.loadUrl("about:blank")
+                        wv.destroy()
+                    } catch (_: Exception) {
+                    }
+                }
+                val dlg = dialogRef.getAndSet(null)
+                if (dlg != null) {
+                    try {
+                        if (dlg.isShowing) dlg.dismiss()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            latch.countDown()
         }
+
+        mainHandler.post {
+            try {
+                val dialog = Dialog(act)
+                dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+                dialog.setCancelable(true)
+                dialog.setCanceledOnTouchOutside(false)
+                dialog.setOnCancelListener {
+                    closeAndFinish(V19WebResult(null, emptyList(), "USER_CANCELLED"))
+                }
+
+                val root = LinearLayout(act).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setBackgroundColor(Color.parseColor("#181A1C"))
+                    val pad = dpToPx(act, 16)
+                    setPadding(pad, pad, pad, pad)
+                    gravity = Gravity.CENTER_HORIZONTAL
+                }
+
+                val titleTv = TextView(act).apply {
+                    text = "Xác minh BLVietsub"
+                    setTextColor(Color.WHITE)
+                    textSize = 18f
+                    gravity = Gravity.CENTER
+                }
+
+                val statusTv = TextView(act).apply {
+                    text = "Đang khởi tạo trình xác minh..."
+                    setTextColor(Color.parseColor("#B0BEC5"))
+                    textSize = 13f
+                    gravity = Gravity.CENTER
+                    setPadding(0, dpToPx(act, 6), 0, dpToPx(act, 10))
+                }
+
+                val webView = WebView(act).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        dpToPx(act, 360),
+                        dpToPx(act, 150)
+                    )
+                    setBackgroundColor(Color.parseColor("#181A1C"))
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.databaseEnabled = true
+                    settings.javaScriptCanOpenWindowsAutomatically = true
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    webChromeClient = WebChromeClient()
+                    webViewClient = WebViewClient()
+                }
+
+                try {
+                    val cm = CookieManager.getInstance()
+                    cm.setAcceptCookie(true)
+                    cm.setAcceptThirdPartyCookies(webView, true)
+                } catch (_: Exception) {
+                }
+
+                val bridge = TurnstileBridge(
+                    onStatusCb = { msg ->
+                        mainHandler.post {
+                            try {
+                                statusTv.text = msg
+                            } catch (_: Exception) {
+                            }
+                        }
+                    },
+                    onSuccessCb = { token, expStr, resolvedJson, ua ->
+                        val expSec = expStr.toLongOrNull() ?: 600L
+                        val realUa = ua.trim().takeIf { it.isNotBlank() }
+                        val sess = if (token.isNotBlank()) {
+                            V19Session(
+                                token = token,
+                                expiryMs = System.currentTimeMillis() + expSec * 1000L,
+                                userAgent = realUa
+                            ).also { sessionCache[movieId] = it }
+                        } else {
+                            null
+                        }
+                        val resolvedList = parseResolvedJson(resolvedJson)
+                        val st = if (resolvedList.isNotEmpty()) "OK(${resolvedList.size})" else "OK_TOK"
+                        closeAndFinish(V19WebResult(sess, resolvedList, st))
+                    },
+                    onErrorCb = { reason ->
+                        closeAndFinish(V19WebResult(null, emptyList(), reason))
+                    }
+                )
+                webView.addJavascriptInterface(bridge, "BLVBridge")
+
+                val cancelBtn = Button(act).apply {
+                    text = "Đóng / Hủy"
+                    setTextColor(Color.WHITE)
+                    setBackgroundColor(Color.parseColor("#37474F"))
+                    val lp = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                    lp.topMargin = dpToPx(act, 10)
+                    layoutParams = lp
+                    setOnClickListener {
+                        closeAndFinish(V19WebResult(null, emptyList(), "USER_CANCELLED"))
+                    }
+                }
+
+                root.addView(titleTv)
+                root.addView(statusTv)
+                root.addView(webView)
+                root.addView(cancelBtn)
+
+                dialog.setContentView(root)
+                dialogRef.set(dialog)
+                webViewRef.set(webView)
+                dialog.show()
+
+                try {
+                    dialog.window?.setLayout(dpToPx(act, 420), ViewGroup.LayoutParams.WRAP_CONTENT)
+                } catch (_: Exception) {
+                }
+
+                webView.requestFocus()
+                webView.loadDataWithBaseURL(
+                    "https://www.blvietsub.vip/",
+                    htmlContent,
+                    "text/html",
+                    "UTF-8",
+                    "https://www.blvietsub.vip/"
+                )
+            } catch (e: Exception) {
+                closeAndFinish(V19WebResult(null, emptyList(), "DLG_${e.javaClass.simpleName}"))
+            }
+        }
+
+        val completed = try {
+            latch.await(45L, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            false
+        }
+        if (!completed) {
+            closeAndFinish(V19WebResult(null, emptyList(), "VIS_TIMEOUT"))
+        }
+
+        return resultRef.get() ?: V19WebResult(null, emptyList(), "VIS_EMPTY")
     }
 
     private suspend fun callV19Resolve(
@@ -1101,7 +1128,7 @@ class BLVietsubProvider : MainAPI() {
         headers: Map<String, String>,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val cleanUrl = streamUrl.replace("&", "&").trim()
+        val cleanUrl = streamUrl.replace("&amp;", "&").trim()
         var found = false
         try {
             M3u8Helper.generateM3u8(
@@ -1255,7 +1282,6 @@ class BLVietsubProvider : MainAPI() {
             "Referer" to "https://ok.ru/"
         )
 
-        // Cách 1: API videoPlayerMetadata trực tiếp của OK.ru
         if (!videoId.isNullOrBlank()) {
             val apiHeaders = mapOf(
                 "User-Agent" to desktopUa,
@@ -1285,7 +1311,6 @@ class BLVietsubProvider : MainAPI() {
             }
         }
 
-        // Cách 2: Trang videoembed chuẩn
         val cleanEmbed = if (!videoId.isNullOrBlank()) {
             "https://ok.ru/videoembed/$videoId"
         } else {
@@ -1324,7 +1349,6 @@ class BLVietsubProvider : MainAPI() {
             }
         }
 
-        // Cách 3: Quét regex dự phòng trên HTML
         val dq = 34.toChar().toString()
         val bs = 92.toChar().toString()
         val cleanText = res.text
@@ -1368,7 +1392,7 @@ class BLVietsubProvider : MainAPI() {
         if (videos != null) {
             for (i in 0 until videos.length()) {
                 val v = videos.optJSONObject(i) ?: continue
-                val vUrl = v.optString("url").replace("&", "&")
+                val vUrl = v.optString("url").replace("&amp;", "&")
                 val qName = v.optString("name")
                 if (!vUrl.startsWith("http")) continue
                 val quality = when (qName.lowercase()) {
@@ -1654,7 +1678,7 @@ class BLVietsubProvider : MainAPI() {
         val autoPlayScript = """
             (function() {
               function tryPlay() {
-                var sels = ['.vjs-big-play-button', '.jw-display-icon-container', '.plyr__control--overlaid', '[aria-label*="Play"]', 'button.play', '#play', 'video'];
+                var sels = ['.vjs-big-play-button', '.jw-display-icon-container', '.plyr__control--overlaid', 'button.play', '#play', 'video'];
                 for (var i = 0; i < sels.length; i++) {
                   var el = document.querySelector(sels[i]);
                   if (el) {
