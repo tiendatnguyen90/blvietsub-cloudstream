@@ -584,7 +584,7 @@ class BLVietsubProvider : MainAPI() {
                 if (sent) return;
                 sent = true;
                 var ua = encodeURIComponent(navigator.userAgent || '');
-                var target = 'https://blv-session.local/?' + params + '&ua=' + ua;
+                var target = 'https://www.blvietsub.vip/robots.txt?blv_hook=1&' + params + '&ua=' + ua;
                 try { fetch(target).catch(function(){}); } catch(e) {}
                 try { var img = new Image(); img.src = target; } catch(e) {}
               }
@@ -673,7 +673,7 @@ class BLVietsubProvider : MainAPI() {
 
         return try {
             val resolver = WebViewResolver(
-                interceptUrl = Regex("""blv-session\.local"""),
+                interceptUrl = Regex("""blv_hook=1"""),
                 useOkhttp = false,
                 script = hookScript,
                 timeout = 22_000L
@@ -681,7 +681,7 @@ class BLVietsubProvider : MainAPI() {
             val res = app.get("$mainUrl/robots.txt", interceptor = resolver)
             val capturedUrl = res.url
 
-            if (!capturedUrl.contains("blv-session.local")) {
+            if (!capturedUrl.contains("blv_hook=1")) {
                 return null to "WV_NO_HOOK"
             }
 
