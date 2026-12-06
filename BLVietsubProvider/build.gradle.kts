@@ -1,4 +1,4 @@
-version = 7
+version = 8
 
 cloudstream {
     description = "Xem phim BLVietsub (hỗ trợ API V19, vượt Turnstile & danh mục theo năm/quốc gia)"
