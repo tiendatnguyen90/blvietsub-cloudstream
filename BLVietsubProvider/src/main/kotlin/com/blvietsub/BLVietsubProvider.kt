@@ -1325,12 +1325,14 @@ class BLVietsubProvider : MainAPI() {
         }
 
         // Cách 3: Quét regex dự phòng trên HTML
+        val dq = 34.toChar().toString()
+        val bs = 92.toChar().toString()
         val cleanText = res.text
-            .replace(""", "\"")
-            .replace("\\\"", "\"")
-            .replace("\\/", "/")
-            .replace("\\u0026", "&")
-        val hlsFallback = Regex("\"(?:hlsManifestUrl|hlsMasterPlaylistUrl|ondemandHls)\"\\s*:\\s*\"(https?:[^\"]+)\"")
+            .replace("&quot;", dq)
+            .replace(bs + dq, dq)
+            .replace(bs + "/", "/")
+            .replace(bs + "u0026", "&")
+        val hlsFallback = Regex("${dq}(?:hlsManifestUrl|hlsMasterPlaylistUrl|ondemandHls)${dq}\\s*:\\s*${dq}(https?:[^${dq}]+)${dq}")
             .find(cleanText)?.groupValues?.get(1)
         if (!hlsFallback.isNullOrBlank()) {
             return emitHls(
@@ -1498,13 +1500,15 @@ class BLVietsubProvider : MainAPI() {
             "Referer" to "https://vkvideo.ru/"
         )
         val rawText = app.get(url = embedUrl, headers = headers).text
+        val dq = 34.toChar().toString()
+        val bs = 92.toChar().toString()
         val text = rawText
-            .replace(""", "\"")
-            .replace("\\\"", "\"")
-            .replace("\\/", "/")
-            .replace("\\u0026", "&")
+            .replace("&quot;", dq)
+            .replace(bs + dq, dq)
+            .replace(bs + "/", "/")
+            .replace(bs + "u0026", "&")
 
-        val hlsRegex = Regex("\"(?:hls|hls_ondemand|hls_live|hls_fmp4)\"\\s*:\\s*\"(https?:[^\"]+)\"")
+        val hlsRegex = Regex("${dq}(?:hls|hls_ondemand|hls_live|hls_fmp4)${dq}\\s*:\\s*${dq}(https?:[^${dq}]+)${dq}")
         val hlsMatch = hlsRegex.find(text)?.groupValues?.get(1)
         if (!hlsMatch.isNullOrBlank()) {
             if (emitHls("$name - $serverName (VK)", hlsMatch, "https://vkvideo.ru/", headers, callback)) {
@@ -1512,7 +1516,7 @@ class BLVietsubProvider : MainAPI() {
             }
         }
 
-        val mp4Regex = Regex("\"url(\\d{3,4})\"\\s*:\\s*\"(https?:[^\"]+)\"")
+        val mp4Regex = Regex("${dq}url(\\d{3,4})${dq}\\s*:\\s*${dq}(https?:[^${dq}]+)${dq}")
         mp4Regex.findAll(text).forEach { m ->
             val q = m.groupValues[1].toIntOrNull() ?: Qualities.Unknown.value
             val mp4Url = m.groupValues[2]
@@ -1545,11 +1549,13 @@ class BLVietsubProvider : MainAPI() {
             "User-Agent" to desktopUa,
             "Referer" to "https://dzen.ru/"
         )
+        val dq = 34.toChar().toString()
+        val bs = 92.toChar().toString()
         val text = app.get(url = embedUrl, headers = headers).text
-            .replace("\\/", "/")
-            .replace("\\u0026", "&")
+            .replace(bs + "/", "/")
+            .replace(bs + "u0026", "&")
 
-        val m3u8Matches = Regex("https?://[^\\s\"'<>]+\\.m3u8[^\\s\"'<>]*")
+        val m3u8Matches = Regex("https?://[^\\s${dq}'<>]+\\.m3u8[^\\s${dq}'<>]*")
             .findAll(text)
             .map { it.value }
             .distinct()
